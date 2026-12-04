@@ -1,0 +1,21 @@
+{
+  "[typescript]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+  "json.schemaDownload.enable": true,
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "workbench.colorCustomizations": {
+    "editor.lineHighlightBorder": "#00FF4125",
+    "editorCursor.foreground": "#00FF41",
+    "tab.activeBorder": "#00FF4135",
+    "tab.activeBorderTop": "#00FF4135",
+    "tab.activeBackground": "#001100",
+    "tab.activeForeground": "#00C853",
+    "statusBar.background": "#001100",
+    "statusBar.foreground": "#00C853",
+    "editorIndentGuide.activeBackground1": "#00FF4135",
+    "editor.selectionBackground": "#00FF4128",
+    "editorBracketHighlight.foreground1": "#00FF41",
+    "editorBracketHighlight.foreground2": "#00C853"
+  }
+}
