@@ -7,8 +7,8 @@
   "workbench.colorCustomizations": {
     "editor.lineHighlightBorder": "#00FF4125",
     "editorCursor.foreground": "#00FF41",
-    "tab.activeBorder": "#00FF4135",
-    "tab.activeBorderTop": "#00FF4135",
+    "tab.activeBorder": "#00FF41",
+    "tab.activeBorderTop": "#00FF41",
     "tab.activeBackground": "#001100",
     "tab.activeForeground": "#00C853",
     "statusBar.background": "#001100",
