@@ -1,28 +1,36 @@
 import './index.css';
 
-import { StrictMode, useEffect, useMemo, useState } from 'react';
+import { StrictMode, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useCounter } from './hooks/useCounter';
 import {
   ENVIRONMENTS,
   ENVIRONMENTS_TOTAL,
+  MERGE_MIN_MODULES,
   generateLayout,
+  hashString,
   manhattan,
+  shuffledLines,
   utcTodayKey,
 } from '../shared/envops';
 import type {
   AgentPingResponse,
   AgentResponse,
+  CampaignStats,
   EnvSpec,
+  ErrorResponse,
   Layout,
   LayoutResponse,
+  MergeResponse,
+  MergeSubmitBody,
+  MergeSubmitResponse,
   ProgressBody,
   ProgressResponse,
   StateResponse,
 } from '../shared/envops';
 
 // ---------------------------------------------------------------------------
-// ENV//DevOps — Phase 4 (Envs 4–6 playable, Dec 6)
+// ENV//DevOps — Dec 6 build: THE MERGE finale (merge-finale-spec.md)
 // All six Environments, same plain PING mechanic (Miles decided Dec 3:
 // difficulty ramps on grid size and block count only — no wrinkles).
 //   ENV 01 LOCALHOST   5x5 · 3 blocks · 15 bandwidth · 3-line compile · connect()
@@ -32,10 +40,13 @@ import type {
 //   ENV 05 PRODUCTION  8x8 · 6 blocks · 19 bandwidth · 7-line compile · deploy()
 //   ENV 06 THE CLOUD   8x8 · 7 blocks · 21 bandwidth · 8-line compile · scale(global)
 // Clearing ENV 03 unlocks A.G.E.N.T. (auto-pings spent from the server-
-// banked pings that accrue 1 per 30 real minutes, cap 6). Clearing ENV 06
-// shows the MERGE teaser — the merge screen + victory screen and the
-// /api/merge POST land in the Dec 6 build (merge-finale-spec.md); until
-// then GET /api/merge keeps honestly reporting "not yet".
+// banked pings that accrue 1 per 30 real minutes, cap 6). Clearing the
+// last Environment unlocks THE MERGE: order the compiled modules into
+// the pipeline (same first-wrong-line grammar as COMPILE), then the
+// victory screen — TECHNOLOGY SAVED. The server validates the merge
+// (POST /api/merge); the client never decides it alone. Cut-to-5
+// fallback: flip MERGE_MIN_MODULES to 5 in shared/envops.ts and the
+// finale runs with five modules (scale(global) drops).
 // Bandwidths for Envs 4–6 are calibrated from the Dec 2 playtest
 // (~2.5 pings/block + ~25% slack); they deliberately differ from design
 // doc §3 (15/16/16), which would leave ENV 05–06 near-unwinnable.
@@ -44,9 +55,22 @@ import type {
 // and /api/agent. Layouts are date-seeded (UTC date + env id), generated
 // server-side and prefetched; the shared generator is the offline fallback,
 // so a failed fetch never bricks the game.
+// Sound pass (v6.1, Miles's request, Dec 6): Web Audio synth bleeps, no
+// audio assets — ping pitch follows the heat (COLD low, HOT high), a thud
+// for an empty dig, an arpeggio for a recovered block, a bleep per line
+// picked in COMPILE / THE MERGE, a buzz on compiler errors, chimes on a
+// clear and on the victory screen. SOUND ON/OFF sits beside PING/DIG.
+// Merge fix (v6.2, Dec 6): the merge tray now refreshes from the server
+// every time THE MERGE opens, and a server rejection shows the server's
+// own message — v6.1 validated a load-time snapshot against live server
+// state and mislabeled the resulting 400 as SERVER UNREACHABLE.
+// Merge entry fix (v6.3, Dec 6): the setup screen gains a RUN THE MERGE
+// button once every required Environment is cleared — in v6.2 the only
+// merge entry points lived on result screens, so a player who reloaded
+// after clearing all six had no path back to the finale.
 // ---------------------------------------------------------------------------
 
-type Screen = 'setup' | 'search' | 'compile' | 'result';
+type Screen = 'setup' | 'search' | 'compile' | 'result' | 'merge' | 'victory';
 
 type Mode = 'ping' | 'dig';
 
@@ -63,6 +87,119 @@ const heatLabel = (distance: number): string => {
   if (distance <= 2) return 'WARM';
   if (distance <= 4) return 'COOL';
   return 'COLD';
+};
+
+// --- sound: Web Audio synth, zero audio assets -----------------------------
+// Every sound is a tiny oscillator blip generated in code, so the game
+// ships no audio files. Pitch follows the heat — the warmer the ping, the
+// higher the note — so your ears triangulate along with the ring highlight.
+type SfxKind =
+  | 'cold'
+  | 'cool'
+  | 'warm'
+  | 'hot'
+  | 'dig'
+  | 'found'
+  | 'bleep'
+  | 'error'
+  | 'success'
+  | 'agent'
+  | 'victory';
+
+const pingSfxKind = (distance: number): SfxKind => {
+  if (distance <= 0) return 'hot';
+  if (distance <= 2) return 'warm';
+  if (distance <= 4) return 'cool';
+  return 'cold';
+};
+
+type NoteSpec = {
+  freq: number;
+  endFreq?: number;
+  type: OscillatorType;
+  dur: number;
+  gain: number;
+  delay: number;
+};
+
+const NOTE_SEQUENCES: Record<SfxKind, NoteSpec[]> = {
+  cold: [{ freq: 165, endFreq: 130, type: 'sine', dur: 0.1, gain: 0.5, delay: 0 }],
+  cool: [{ freq: 262, type: 'sine', dur: 0.09, gain: 0.5, delay: 0 }],
+  warm: [{ freq: 392, type: 'triangle', dur: 0.09, gain: 0.55, delay: 0 }],
+  hot: [
+    { freq: 622, type: 'square', dur: 0.06, gain: 0.3, delay: 0 },
+    { freq: 932, type: 'square', dur: 0.09, gain: 0.3, delay: 0.06 },
+  ],
+  dig: [{ freq: 98, endFreq: 55, type: 'sawtooth', dur: 0.15, gain: 0.5, delay: 0 }],
+  found: [
+    { freq: 523, type: 'triangle', dur: 0.08, gain: 0.5, delay: 0 },
+    { freq: 659, type: 'triangle', dur: 0.08, gain: 0.5, delay: 0.07 },
+    { freq: 784, type: 'triangle', dur: 0.12, gain: 0.55, delay: 0.14 },
+  ],
+  bleep: [{ freq: 740, type: 'square', dur: 0.05, gain: 0.2, delay: 0 }],
+  error: [{ freq: 147, endFreq: 110, type: 'sawtooth', dur: 0.18, gain: 0.4, delay: 0 }],
+  success: [
+    { freq: 440, type: 'triangle', dur: 0.09, gain: 0.5, delay: 0 },
+    { freq: 554, type: 'triangle', dur: 0.09, gain: 0.5, delay: 0.08 },
+    { freq: 659, type: 'triangle', dur: 0.09, gain: 0.5, delay: 0.16 },
+    { freq: 880, type: 'triangle', dur: 0.16, gain: 0.55, delay: 0.24 },
+  ],
+  agent: [{ freq: 440, type: 'sine', dur: 0.28, gain: 0.3, delay: 0 }],
+  victory: [
+    { freq: 392, type: 'triangle', dur: 0.1, gain: 0.5, delay: 0 },
+    { freq: 523, type: 'triangle', dur: 0.1, gain: 0.5, delay: 0.09 },
+    { freq: 659, type: 'triangle', dur: 0.1, gain: 0.5, delay: 0.18 },
+    { freq: 784, type: 'triangle', dur: 0.1, gain: 0.5, delay: 0.27 },
+    { freq: 1047, type: 'triangle', dur: 0.22, gain: 0.55, delay: 0.36 },
+  ],
+};
+
+let sharedAudioCtx: AudioContext | null = null;
+
+const getAudioCtx = (): AudioContext | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!Ctor) return null;
+    if (!sharedAudioCtx) sharedAudioCtx = new Ctor();
+    if (sharedAudioCtx.state === 'suspended') void sharedAudioCtx.resume();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+};
+
+const playSfx = (kind: SfxKind): void => {
+  const ctx = getAudioCtx();
+  if (!ctx) return;
+  try {
+    const master = ctx.createGain();
+    master.gain.value = 0.16;
+    master.connect(ctx.destination);
+    const start = ctx.currentTime + 0.01;
+    for (const note of NOTE_SEQUENCES[kind]) {
+      const osc = ctx.createOscillator();
+      const envelope = ctx.createGain();
+      const t0 = start + note.delay;
+      osc.type = note.type;
+      osc.frequency.setValueAtTime(note.freq, t0);
+      if (note.endFreq !== undefined) {
+        osc.frequency.exponentialRampToValueAtTime(note.endFreq, t0 + note.dur);
+      }
+      envelope.gain.setValueAtTime(0.0001, t0);
+      envelope.gain.exponentialRampToValueAtTime(note.gain, t0 + 0.012);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, t0 + note.dur);
+      osc.connect(envelope);
+      envelope.connect(master);
+      osc.start(t0);
+      osc.stop(t0 + note.dur + 0.05);
+    }
+  } catch {
+    // Sound is garnish — it never breaks the game.
+  }
 };
 
 // Grid columns per Environment size. Static class names (Tailwind scans
@@ -105,6 +242,14 @@ const StatCell = ({
 
 type PingReading = { latency: number; agent?: boolean };
 
+// The server's error shape ({ status: 'error', message }) — it carries no
+// 'type' field, so it cannot be discriminated from the success shapes by
+// 'type' alone; this guard checks the one field only it has.
+const isErrorResponse = (value: unknown): value is ErrorResponse =>
+  typeof value === 'object' &&
+  value !== null &&
+  (value as { status?: unknown }).status === 'error';
+
 export const App = () => {
   const { username, loading } = useCounter();
 
@@ -124,6 +269,19 @@ export const App = () => {
   const [serverOnline, setServerOnline] = useState(false);
   const [serverLayouts, setServerLayouts] = useState<Record<number, Layout>>({});
   const [compileAttempts, setCompileAttempts] = useState(1);
+
+  // --- THE MERGE (Dec 6 finale) -------------------------------------------
+  // mergeModules: the compiled modules in pipeline order, from the server.
+  // The tray shuffles them; the server validates the submitted order.
+  const [mergeModules, setMergeModules] = useState<string[]>([]);
+  const [mergeOrder, setMergeOrder] = useState<string[]>([]);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [mergeAttempts, setMergeAttempts] = useState(0);
+  const [mergeHint, setMergeHint] = useState<string | null>(null);
+  const [mergeDone, setMergeDone] = useState(false);
+  const [campaign, setCampaign] = useState<CampaignStats | null>(null);
+  const [mergeSubmitting, setMergeSubmitting] = useState(false);
+  const mergeReady = clearedEnvs.length >= MERGE_MIN_MODULES;
 
   // The template tsconfig enables noUncheckedIndexedAccess, so indexed
   // lookups are typed as possibly undefined — narrow them once, here.
@@ -169,6 +327,17 @@ export const App = () => {
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [mode, setMode] = useState<Mode>('ping');
+  const [soundOn, setSoundOn] = useState(true);
+  const soundOnRef = useRef(true);
+  const sfx = (kind: SfxKind): void => {
+    if (soundOnRef.current) playSfx(kind);
+  };
+  const toggleSound = (): void => {
+    const next = !soundOn;
+    setSoundOn(next);
+    soundOnRef.current = next;
+    if (next) playSfx('bleep');
+  };
   const [notice, setNotice] = useState<string | null>(null);
   const [lastPing, setLastPing] = useState<{ tile: number; distance: number } | null>(null);
   const [agentPingDone, setAgentPingDone] = useState(false);
@@ -205,6 +374,20 @@ export const App = () => {
         }
       } catch (error) {
         console.error('Failed to load Agent state', error);
+      }
+      // THE MERGE status: whether the finale is done, and the campaign
+      // receipts for the victory screen.
+      try {
+        const res = await fetch('/api/merge');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as MergeResponse;
+        if (data.type === 'merge') {
+          setMergeModules(data.modules);
+          setMergeDone(data.done);
+          setCampaign(data.campaign);
+        }
+      } catch (error) {
+        console.error('Failed to load merge status', error);
       }
       // Prefetch today's layouts so the server is the source of truth;
       // the shared generator below is the identical fallback.
@@ -279,6 +462,7 @@ export const App = () => {
         const nearest = Math.min(...remaining.map((t) => manhattan(tile, t, env.size)));
         const latency = 18 + 14 * nearest;
         setPinged((prev) => ({ ...prev, [tile]: { latency, agent: true } }));
+        if (soundOnRef.current) playSfx('agent');
         setNotice(
           `A.G.E.N.T. AUTO-PING ${latency}ms — ${heatLabel(nearest)} (amber). Free — no bandwidth spent.`,
         );
@@ -332,6 +516,7 @@ export const App = () => {
         // pulses and relabels as a DIG prompt — one tap extracts it.
         if (Math.round((reading.latency - 18) / 14) === 0) {
           setFoundTiles((prev) => [...prev, tile]);
+          sfx('found');
           setNotice(
             `BLOCK RECOVERED — ${lineForTile(tile)} (${foundTiles.length + 1}/${env.blocks}). Old pings may be stale — fresh pings triangulate the next block.`,
           );
@@ -342,6 +527,7 @@ export const App = () => {
       }
       // PING: costs 1 bandwidth, returns latency to the nearest uncollected block.
       if (bandwidthUsed >= env.bandwidth) {
+        sfx('error');
         setNotice('BANDWIDTH DEPLETED — reboot the shift to refill.');
         return;
       }
@@ -353,6 +539,7 @@ export const App = () => {
       setPinged((prev) => ({ ...prev, [tile]: { latency } }));
       setLastPing({ tile, distance: nearest });
       setBandwidthUsed((prev) => prev + 1);
+      sfx(pingSfxKind(nearest));
       setNotice(
         nearest === 0
           ? 'DIRECT HIT — tap this rack again to extract the block.'
@@ -366,17 +553,20 @@ export const App = () => {
     // DIG mode: free. Only reveals a block if one is actually there.
     if (blockTiles.includes(tile)) {
       setFoundTiles((prev) => [...prev, tile]);
+      sfx('found');
       setNotice(
         `BLOCK RECOVERED — ${lineForTile(tile)} (${foundTiles.length + 1}/${env.blocks}). Old pings may be stale — fresh pings triangulate the next block.`,
       );
     } else {
       setDugEmpty((prev) => [...prev, tile]);
+      sfx('dig');
       setNotice('DIG: empty rack. Nothing but dust and old cables.');
     }
   };
 
   const runCompile = () => {
     if (compileOrder.length < env.lines.length) {
+      sfx('error');
       setCompileError(
         `Compiler: ${env.lines.length - compileOrder.length} block(s) missing from the sequence.`,
       );
@@ -422,6 +612,7 @@ export const App = () => {
           console.error('Failed to save progress', error);
         }
       })();
+      sfx('success');
       setCompileError(null);
       setScreen('result');
       return;
@@ -430,9 +621,124 @@ export const App = () => {
     const expectedLine = env.lines[firstWrong] ?? '';
     const gotIdx = compileOrder[firstWrong];
     const gotLine = gotIdx === undefined ? '' : (env.lines[gotIdx] ?? '');
+    sfx('error');
     setCompileError(
       `Line ${firstWrong + 1}: expected '${expectedLine}' — got '${gotLine}'.`,
     );
+  };
+
+  // THE MERGE tray: the compiled modules, shuffled so the tray never
+  // deals the true pipeline order — the same rule as the COMPILE tray.
+  const mergeTray = useMemo(() => {
+    if (mergeModules.length === 0) return [];
+    const order = shuffledLines(hashString(`${dateKey}:merge`), mergeModules.length);
+    return order
+      .map((i) => mergeModules[i])
+      .filter((m): m is string => m !== undefined);
+  }, [mergeModules, dateKey]);
+
+  // Submit the merge. The server validates the order and returns the
+  // first conflict — the client never decides the merge alone.
+  const runMerge = () => {
+    if (mergeOrder.length < mergeModules.length) {
+      sfx('error');
+      setMergeError(
+        `MERGE: ${mergeModules.length - mergeOrder.length} module(s) missing from the pipeline.`,
+      );
+      return;
+    }
+    setMergeSubmitting(true);
+    const body: MergeSubmitBody = { order: mergeOrder };
+    void (async () => {
+      try {
+        const res = await fetch('/api/merge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const parsed: unknown = await res.json().catch(() => null);
+        // A 400 from the server is a real answer (the finale is locked, or
+        // the tray drifted from the server's compiled count) — surface its
+        // message instead of mislabeling it as a network failure.
+        if (isErrorResponse(parsed)) {
+          sfx('error');
+          setMergeError(
+            `MERGE REJECTED — ${parsed.message}. Reload the post to resync, then try again.`,
+          );
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = parsed as MergeSubmitResponse | null;
+        if (data === null || data.type !== 'merge-submit') {
+          throw new Error('Unexpected response');
+        }
+        if (data.success) {
+          sfx('victory');
+          setMergeDone(true);
+          setMergeError(null);
+          setMergeHint(null);
+          // Refresh the campaign receipts for the victory screen.
+          try {
+            const statusRes = await fetch('/api/merge');
+            if (statusRes.ok) {
+              const status = (await statusRes.json()) as MergeResponse;
+              if (status.type === 'merge') setCampaign(status.campaign);
+            }
+          } catch (error) {
+            console.error('Failed to refresh merge status', error);
+          }
+          setScreen('victory');
+          return;
+        }
+        // A conflict is information, same as COMPILE — no punishment.
+        sfx('error');
+        const attempts = mergeAttempts + 1;
+        setMergeAttempts(attempts);
+        const slot = (data.conflictAt ?? 0) + 1;
+        setMergeError(
+          `MERGE CONFLICT — Slot ${slot}: expected '${data.expected ?? ''}' — got '${data.got ?? ''}'.`,
+        );
+        // The Agent's one assist, after two misses: it names the correct
+        // module for the slot the player got wrong. It never solves the
+        // merge — the finale belongs to the player.
+        if (attempts >= 2 && data.expected) {
+          setMergeHint(
+            `A.G.E.N.T. HINT — Slot ${slot} is '${data.expected}'. One hint, then it's all you.`,
+          );
+        }
+      } catch (error) {
+        console.error('Failed to submit the merge', error);
+        sfx('error');
+        setMergeError('MERGE SERVER UNREACHABLE — the App is still yours to build. Try again.');
+      } finally {
+        setMergeSubmitting(false);
+      }
+    })();
+  };
+
+  const startMerge = () => {
+    setMergeOrder([]);
+    setMergeError(null);
+    setMergeHint(null);
+    setMergeAttempts(0);
+    setScreen('merge');
+    // Refresh the finale state so the tray matches the server's live
+    // compiled count — the load-time snapshot goes stale when the player
+    // clears an Environment in the same session they attempt the merge.
+    void (async () => {
+      try {
+        const res = await fetch('/api/merge');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as MergeResponse;
+        if (data.type === 'merge') {
+          setMergeModules(data.modules);
+          setMergeDone(data.done);
+          setCampaign(data.campaign);
+        }
+      } catch (error) {
+        console.error('Failed to refresh merge status', error);
+      }
+    })();
   };
 
   const hintText =
@@ -534,6 +840,32 @@ export const App = () => {
             </span>
           </div>
 
+          {mergeDone && (
+            <div className="rounded border border-teal-300/60 bg-teal-400/10 px-4 py-3 text-center">
+              <span className="font-mono text-[0.65rem] tracking-[0.25em] text-teal-300">
+                THE APP — ONLINE
+              </span>
+              <p className="mt-1 text-sm text-zinc-300">
+                You rebuilt the App. Every server, everywhere, is back online.
+              </p>
+              <button
+                className="mt-2 font-mono text-[0.65rem] tracking-[0.25em] text-teal-200 underline transition-colors hover:text-teal-100"
+                onClick={() => setScreen('victory')}
+              >
+                VIEW VICTORY →
+              </button>
+            </div>
+          )}
+
+          {!mergeDone && clearedEnvs.length >= MERGE_MIN_MODULES && (
+            <button
+              className="rounded border border-teal-300 bg-teal-400/20 px-8 py-3 font-mono text-sm font-bold tracking-[0.25em] text-teal-100 shadow-[0_0_18px_rgba(94,234,212,0.35)] transition-colors hover:bg-teal-400/30"
+              onClick={startMerge}
+            >
+              RUN THE MERGE — BUILD THE APP
+            </button>
+          )}
+
           <button
             className="rounded bg-teal-400 px-8 py-3 font-mono text-sm font-bold tracking-[0.25em] text-zinc-950 transition-colors hover:bg-teal-300 disabled:cursor-not-allowed disabled:opacity-40"
             onClick={() => startShift(nextEnvId)}
@@ -599,6 +931,16 @@ export const App = () => {
               onClick={() => setMode('dig')}
             >
               DIG
+            </button>
+            <button
+              className={`rounded px-3 py-2 font-mono text-sm font-bold tracking-[0.2em] transition-colors ${
+                soundOn
+                  ? 'border border-teal-400/60 text-teal-200'
+                  : 'border border-zinc-700 text-zinc-500 hover:text-zinc-300'
+              }`}
+              onClick={toggleSound}
+            >
+              {soundOn ? 'SOUND ON' : 'SOUND OFF'}
             </button>
           </div>
 
@@ -735,9 +1077,10 @@ export const App = () => {
             {compileOrder.map((line, i) => (
               <button
                 key={`seq-${line}`}
-                onClick={() =>
-                  setCompileOrder((prev) => prev.filter((l) => l !== line))
-                }
+                onClick={() => {
+                  sfx('bleep');
+                  setCompileOrder((prev) => prev.filter((l) => l !== line));
+                }}
                 className="rounded border border-teal-400/50 bg-teal-400/10 px-3 py-2 text-left font-mono text-sm text-teal-100 transition-colors hover:border-teal-300"
               >
                 <span className="mr-2 text-zinc-500">{i + 1}.</span>
@@ -756,9 +1099,10 @@ export const App = () => {
               .map((line) => (
                 <button
                   key={`tray-${line}`}
-                  onClick={() =>
-                    setCompileOrder((prev) => [...prev, line])
-                  }
+                  onClick={() => {
+                    sfx('bleep');
+                    setCompileOrder((prev) => [...prev, line]);
+                  }}
                   className="rounded border border-zinc-700 bg-zinc-900 px-3 py-2 text-left font-mono text-sm text-zinc-300 transition-colors hover:border-teal-400/60 hover:text-teal-100"
                 >
                   {env.lines[line]}
@@ -784,6 +1128,181 @@ export const App = () => {
             onClick={() => setScreen('search')}
           >
             ← BACK TO SEARCH
+          </button>
+        </main>
+      )}
+
+      {screen === 'merge' && (
+        <main className="relative flex w-full max-w-md flex-col gap-4 rounded-lg border border-teal-400/25 bg-zinc-900/80 p-5">
+          <div className="flex items-baseline justify-between">
+            <h2 className="font-mono text-sm font-bold tracking-[0.3em] text-zinc-200">
+              THE MERGE // THE APP
+            </h2>
+            <span className="font-mono text-[0.65rem] tracking-[0.25em] text-teal-300">
+              {mergeModules.length} MODULES
+            </span>
+          </div>
+
+          <p className="text-sm leading-relaxed text-zinc-400">
+            You already know the answer — the Environments <em>are</em> the
+            pipeline, in order. Tap a module to add it to the pipeline, tap
+            it again to take it out. The compiler will tell you the first
+            slot you got wrong.
+          </p>
+
+          {/* pipeline under construction */}
+          <div className="flex flex-col gap-2">
+            {mergeOrder.length === 0 && (
+              <div className="rounded border border-dashed border-zinc-700 px-3 py-4 text-center font-mono text-[0.7rem] tracking-widest text-zinc-600">
+                PIPELINE EMPTY — TAP MODULES BELOW TO ADD THEM
+              </div>
+            )}
+            {mergeOrder.map((module, i) => (
+              <button
+                key={`pipe-${module}`}
+                onClick={() => {
+                  sfx('bleep');
+                  setMergeOrder((prev) => prev.filter((m) => m !== module));
+                }}
+                className="rounded border border-teal-400/50 bg-teal-400/10 px-3 py-2 text-left font-mono text-sm text-teal-100 transition-colors hover:border-teal-300"
+              >
+                <span className="mr-2 text-zinc-500">{i + 1}.</span>
+                {module}
+              </button>
+            ))}
+          </div>
+
+          {/* module tray */}
+          <div className="flex flex-col gap-2 border-t border-zinc-800 pt-3">
+            <span className="font-mono text-[0.65rem] tracking-[0.25em] text-zinc-500">
+              MODULE TRAY
+            </span>
+            {mergeTray
+              .filter((module) => !mergeOrder.includes(module))
+              .map((module) => (
+                <button
+                  key={`tray-${module}`}
+                  onClick={() => {
+                    sfx('bleep');
+                    setMergeOrder((prev) => [...prev, module]);
+                  }}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-3 py-2 text-left font-mono text-sm text-zinc-300 transition-colors hover:border-teal-400/60 hover:text-teal-100"
+                >
+                  {module}
+                </button>
+              ))}
+          </div>
+
+          {mergeError && (
+            <p className="rounded border border-red-400/50 bg-red-500/10 px-3 py-2 font-mono text-[0.75rem] leading-relaxed text-red-200">
+              {mergeError}
+            </p>
+          )}
+
+          {mergeHint && (
+            <p className="rounded border border-amber-400/60 bg-amber-500/10 px-3 py-2 font-mono text-[0.75rem] leading-relaxed text-amber-200">
+              {mergeHint}
+            </p>
+          )}
+
+          <button
+            className="rounded bg-teal-400 px-8 py-3 font-mono text-sm font-bold tracking-[0.25em] text-zinc-950 transition-colors hover:bg-teal-300 disabled:cursor-not-allowed disabled:opacity-40"
+            onClick={runMerge}
+            disabled={mergeSubmitting}
+          >
+            {mergeSubmitting ? 'MERGING…' : 'MERGE'}
+          </button>
+
+          <button
+            className="font-mono text-[0.65rem] tracking-[0.25em] text-zinc-600 transition-colors hover:text-zinc-300"
+            onClick={() => setScreen('result')}
+          >
+            ← BACK TO RESULT
+          </button>
+        </main>
+      )}
+
+      {screen === 'victory' && (
+        <main className="relative flex w-full max-w-md flex-col gap-4 rounded-lg border border-teal-400/25 bg-zinc-900/80 p-5 text-center">
+          <span className="font-mono text-[0.65rem] tracking-[0.4em] text-teal-300">
+            ALL SERVERS RESPONDING
+          </span>
+          <h2 className="bg-gradient-to-b from-zinc-50 via-zinc-300 to-zinc-500 bg-clip-text font-serif text-4xl font-bold tracking-tight text-transparent drop-shadow-[0_0_18px_rgba(94,234,212,0.35)]">
+            TECHNOLOGY SAVED.
+          </h2>
+          <p className="text-sm text-zinc-400">
+            You rebuilt the App. Every server, everywhere, is back online.
+          </p>
+
+          {/* the world coming back: the grid lights up row by row */}
+          <div className="mx-auto grid w-full max-w-[240px] grid-cols-8 gap-1">
+            {Array.from({ length: 64 }, (_, i) => (
+              <div
+                key={i}
+                className="aspect-square animate-pulse rounded-sm bg-teal-400/70"
+                style={{ animationDelay: `${Math.floor(i / 8) * 220}ms` }}
+              />
+            ))}
+          </div>
+          {/* dot-grid world map reconnecting */}
+          <div className="mx-auto flex w-full max-w-[240px] flex-col gap-1.5">
+            {[5, 9, 12, 12, 10, 6].map((count, row) => (
+              <div key={row} className="flex justify-center gap-1.5">
+                {Array.from({ length: count }, (_, i) => (
+                  <span
+                    key={i}
+                    className="h-1.5 w-1.5 animate-pulse rounded-full bg-teal-300/80"
+                    style={{ animationDelay: `${(row * 2 + i) * 90}ms` }}
+                  />
+                ))}
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-stretch justify-center divide-x divide-zinc-800 rounded border border-zinc-800 bg-black/30">
+            <StatCell
+              label="DAYS PLAYED"
+              value={campaign ? String(campaign.daysPlayed) : '—'}
+            />
+            <StatCell
+              label="TOTAL PINGS"
+              value={campaign ? String(campaign.totalPings) : '—'}
+              accent
+            />
+            <StatCell
+              label="BEST TIME"
+              value={
+                campaign && campaign.bestTimeSec !== null
+                  ? formatTime(campaign.bestTimeSec)
+                  : '—'
+              }
+            />
+            <StatCell
+              label="STREAK"
+              value={campaign ? String(campaign.streak) : '—'}
+            />
+            <StatCell
+              label="AGENT BANKED"
+              value={campaign ? String(campaign.agentBanked) : '—'}
+            />
+            <StatCell
+              label="AGENT SPENT"
+              value={campaign ? String(campaign.agentSpent) : '—'}
+            />
+          </div>
+
+          <p className="text-sm leading-relaxed text-zinc-400">
+            Operator <span className="font-mono text-teal-200">{callsign}</span>{' '}
+            merged {mergeModules.length} modules in {mergeAttempts + 1}{' '}
+            {mergeAttempts + 1 === 1 ? 'attempt' : 'attempts'}. Post your
+            victory in the comments — how many merges did it take you?
+          </p>
+
+          <button
+            className="rounded bg-teal-400 px-8 py-3 font-mono text-sm font-bold tracking-[0.25em] text-zinc-950 transition-colors hover:bg-teal-300"
+            onClick={() => setScreen('setup')}
+          >
+            ← RETURN TO SETUP
           </button>
         </main>
       )}
@@ -834,14 +1353,35 @@ export const App = () => {
                 {nextEnv.flavor} Same DevOp, bigger grid.
               </p>
             </div>
-          ) : (
+          ) : null}
+
+          {mergeDone ? (
+            <div className="rounded border border-teal-300/60 bg-teal-400/10 px-4 py-3 text-left">
+              <span className="font-mono text-[0.65rem] tracking-[0.25em] text-teal-300">
+                THE APP — ONLINE
+              </span>
+              <p className="mt-1 text-sm text-zinc-300">
+                The merge is done. Technology is saved.
+              </p>
+            </div>
+          ) : mergeReady ? (
             <div className="rounded border border-teal-300/60 bg-teal-400/10 px-4 py-3 text-left">
               <span className="font-mono text-[0.65rem] tracking-[0.25em] text-teal-300">
                 ALL MODULES COMPILED — THE MERGE IS READY
               </span>
               <p className="mt-1 text-sm text-zinc-300">
-                connect, fetch, test, stage, deploy, scale — six modules,
-                one App. THE MERGE arrives Dec 6.
+                {mergeModules.join(', ')} — {mergeModules.length} modules, one
+                App. Order them into the pipeline and bring the world back
+                online.
+              </p>
+            </div>
+          ) : (
+            <div className="rounded border border-zinc-800 bg-black/30 px-4 py-3 text-left">
+              <span className="font-mono text-[0.65rem] tracking-[0.25em] text-zinc-500">
+                THE MERGE // {clearedEnvs.length}/{MERGE_MIN_MODULES} MODULES
+              </span>
+              <p className="mt-1 text-sm text-zinc-400">
+                Compile every Environment and the merge unlocks.
               </p>
             </div>
           )}
@@ -852,6 +1392,22 @@ export const App = () => {
               onClick={() => startShift(env.id + 1)}
             >
               PROCEED TO ENV 0{env.id + 1}
+            </button>
+          ) : null}
+          {mergeReady && !mergeDone ? (
+            <button
+              className="rounded bg-teal-400 px-8 py-3 font-mono text-sm font-bold tracking-[0.25em] text-zinc-950 transition-colors hover:bg-teal-300"
+              onClick={startMerge}
+            >
+              MERGE THE APP
+            </button>
+          ) : null}
+          {mergeDone ? (
+            <button
+              className="rounded bg-teal-400 px-8 py-3 font-mono text-sm font-bold tracking-[0.25em] text-zinc-950 transition-colors hover:bg-teal-300"
+              onClick={() => setScreen('victory')}
+            >
+              VIEW VICTORY
             </button>
           ) : null}
           <button

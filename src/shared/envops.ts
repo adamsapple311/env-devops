@@ -148,6 +148,14 @@ export const ENVIRONMENTS: EnvSpec[] = [
 
 export const ENVIRONMENTS_TOTAL = 6;
 
+// THE MERGE (merge-finale-spec.md §1): the finale unlocks when the player
+// has compiled this many modules. 6 is the full launch. If Dec 6 runs
+// long, flip this to 5 — the merge then runs with the first five modules
+// (connect, fetch, test, stage, deploy) and drops scale(global). The
+// server and the client both read this one constant, so the fallback is a
+// single-line change, never a hunt.
+export const MERGE_MIN_MODULES = 6;
+
 // A.G.E.N.T. away-progress rules (design doc §4): one auto-ping per 30
 // minutes of real time while unlocked, banked up to 6. The Agent never
 // completes an Environment — it only banks pings the player spends.
@@ -319,11 +327,28 @@ export type LayoutResponse = {
   layout: Layout;
 };
 
+// Campaign receipts for the victory screen (merge-finale-spec.md §3).
+// The server accumulates these from the per-Environment clears it already
+// records — totals, not per-day detail, so the victory screen is honest
+// about the whole campaign.
+export type CampaignStats = {
+  daysPlayed: number;
+  totalPings: number;
+  bestTimeSec: number | null;
+  totalCompileAttempts: number;
+  agentBanked: number;
+  agentSpent: number;
+  streak: number;
+};
+
 export type MergeResponse = {
   type: 'merge';
-  status: 'locked' | 'ready';
+  status: 'locked' | 'ready' | 'done';
   compiled: number;
   needed: number;
+  done: boolean;
+  modules: string[];
+  campaign: CampaignStats | null;
 };
 
 // Phase 4 (Dec 6) merge contract (merge-finale-spec.md §4): the client
