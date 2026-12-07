@@ -250,6 +250,12 @@ const isErrorResponse = (value: unknown): value is ErrorResponse =>
   value !== null &&
   (value as { status?: unknown }).status === 'error';
 
+// Module-level helper: the React Compiler flags Date.now() as impure
+// inside the component, so the clock read lives outside it.
+function secondsSince(startedAt: number): number {
+  return Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+}
+
 export const App = () => {
   const { username, loading } = useCounter();
 
@@ -342,11 +348,11 @@ export const App = () => {
   const [lastPing, setLastPing] = useState<{ tile: number; distance: number } | null>(null);
   const [agentPingDone, setAgentPingDone] = useState(false);
 
-  useEffect(() => {
-    if (username && !callsignEdited) {
-      setCallsign(username);
-    }
-  }, [username, callsignEdited]);
+  // Derive the default callsign from the username during render.
+  // (React's recommended replacement for syncing state in an effect.)
+  if (username && !callsignEdited && callsign !== username) {
+    setCallsign(username);
+  }
 
   // Phase 3 sync: restore the save, the Agent's banked pings, and today's
   // server layouts. Any failure leaves local state untouched — the game
@@ -574,9 +580,7 @@ export const App = () => {
     }
     const firstWrong = compileOrder.findIndex((line, i) => line !== i);
     if (firstWrong === -1) {
-      const seconds = startedAt
-        ? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
-        : elapsedSec;
+      const seconds = startedAt ? secondsSince(startedAt) : elapsedSec;
       setElapsedSec(seconds);
       setClearedEnvs((prev) =>
         prev.includes(env.id) ? prev : [...prev, env.id],
